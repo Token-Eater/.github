@@ -1,0 +1,737 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>DROL '83 — a playable homage</title>
+<!--APP-->
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; padding: 0; background: #0a0a12; height: 100%; }
+  body {
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    min-height: 100vh; font-family: "Courier New", monospace; color: #9be89b;
+    -webkit-user-select: none; user-select: none; touch-action: manipulation;
+  }
+  #wrap { position: relative; width: min(96vw, calc((96vh - 90px) * 640 / 440)); }
+  canvas {
+    display: block; width: 100%; image-rendering: pixelated; image-rendering: crisp-edges;
+    background: #000; border: 4px solid #23233a; border-radius: 6px;
+    box-shadow: 0 0 40px rgba(80,120,255,.15);
+  }
+  #hint { margin-top: 8px; font-size: 12px; color: #5b6b8a; text-align: center; line-height: 1.6; }
+  #pads { display: none; width: min(96vw, 560px); margin-top: 10px; justify-content: space-between; align-items: center; }
+  .padbtn {
+    width: 58px; height: 58px; border-radius: 12px; border: 2px solid #3a3a5c; background: #14142a;
+    color: #9be89b; font-size: 22px; font-family: inherit; display: flex; align-items: center; justify-content: center;
+    touch-action: none;
+  }
+  .padbtn:active { background: #26264a; }
+  #dpad { display: grid; grid-template-columns: repeat(3, 58px); grid-template-rows: repeat(3, 58px); gap: 4px; }
+  #fireBtn { width: 84px; height: 84px; border-radius: 50%; font-size: 15px; letter-spacing: 1px; }
+  @media (pointer: coarse) { #pads { display: flex; } #hint .kbd { display: none; } }
+</style>
+<div id="wrap"><canvas id="cv" width="640" height="440"></canvas></div>
+<div id="pads">
+  <div id="dpad">
+    <div></div><button class="padbtn" data-k="up">▲</button><div></div>
+    <button class="padbtn" data-k="left">◀</button><div></div><button class="padbtn" data-k="right">▶</button>
+    <div></div><button class="padbtn" data-k="down">▼</button><div></div>
+  </div>
+  <button class="padbtn" id="fireBtn" data-k="fire">FIRE</button>
+</div>
+<div id="hint">
+  <span class="kbd">ARROWS / WASD — fly &nbsp;·&nbsp; SPACE — fire &nbsp;·&nbsp; ENTER — start / pause</span><br>
+  An original homage to Brøderbund's 1983 classic. All code &amp; art written from scratch.
+</div>
+
+<script>
+"use strict";
+/* ================================================================
+   DROL '83 — an original, from-scratch homage to the 1983 maze
+   shooter. Fly your rescue-bot through the catacombs, zap the
+   crawlers, dodge what falls down the shafts, break the magnet's
+   grip, and bring the boy, the girl and their pet home safe.
+   ================================================================ */
+
+const TILE = 16, COLS = 40, ROWS = 25;        // playfield 640 x 400
+const HUD_H = 40, W = COLS * TILE, H = ROWS * TILE + HUD_H;
+const cv = document.getElementById("cv"), ctx = cv.getContext("2d");
+ctx.imageSmoothingEnabled = false;
+
+/* ---------------- tiny seeded RNG (mulberry32) ---------------- */
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/* ---------------- sound (WebAudio, synthesized) ---------------- */
+let AC = null;
+function audio() {
+  if (!AC) { try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} }
+  if (AC && AC.state === "suspended") AC.resume();
+  return AC;
+}
+function beep(f0, f1, dur, type, vol) {
+  const ac = audio(); if (!ac) return;
+  const o = ac.createOscillator(), g = ac.createGain(), t = ac.currentTime;
+  o.type = type; o.frequency.setValueAtTime(f0, t);
+  o.frequency.exponentialRampToValueAtTime(Math.max(1, f1), t + dur);
+  g.gain.setValueAtTime(vol, t);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  o.connect(g); g.connect(ac.destination); o.start(t); o.stop(t + dur);
+}
+const sfx = {
+  shoot:  () => beep(880, 220, 0.09, "square", 0.12),
+  hit:    () => beep(300, 60, 0.15, "sawtooth", 0.15),
+  clank:  () => beep(160, 90, 0.08, "square", 0.10),
+  rescue: () => { beep(523, 523, 0.09, "square", 0.14); setTimeout(() => beep(659, 659, 0.09, "square", 0.14), 90); setTimeout(() => beep(1047, 1047, 0.15, "square", 0.14), 180); },
+  die:    () => beep(600, 40, 0.7, "sawtooth", 0.18),
+  magnet: () => beep(70, 90, 0.1, "sine", 0.10),
+  level:  () => { [392, 523, 659, 784, 1047].forEach((f, i) => setTimeout(() => beep(f, f, 0.12, "square", 0.14), i * 110)); },
+  thud:   () => beep(120, 50, 0.1, "triangle", 0.12),
+};
+
+/* ---------------- input ---------------- */
+const keys = { left: false, right: false, up: false, down: false, fire: false };
+let startPressed = false;
+const KEYMAP = {
+  ArrowLeft: "left", KeyA: "left", ArrowRight: "right", KeyD: "right",
+  ArrowUp: "up", KeyW: "up", ArrowDown: "down", KeyS: "down", Space: "fire",
+};
+addEventListener("keydown", e => {
+  if (KEYMAP[e.code]) { keys[KEYMAP[e.code]] = true; e.preventDefault(); }
+  if (e.code === "Enter") { startPressed = true; e.preventDefault(); }
+  audio();
+});
+addEventListener("keyup", e => { if (KEYMAP[e.code]) keys[KEYMAP[e.code]] = false; });
+for (const b of document.querySelectorAll(".padbtn[data-k]")) {
+  const k = b.dataset.k;
+  const on = e => { e.preventDefault(); keys[k] = true; startPressed = true; audio(); };
+  const off = e => { e.preventDefault(); keys[k] = false; };
+  b.addEventListener("pointerdown", on);
+  b.addEventListener("pointerup", off);
+  b.addEventListener("pointercancel", off);
+  b.addEventListener("pointerleave", off);
+}
+cv.addEventListener("pointerdown", () => { startPressed = true; audio(); });
+
+/* ---------------- pixel-art sprites (all original) ----------------
+   Strings of 8x8 (or noted) cells; each char indexes the palette. */
+const PAL = {
+  ".": null,
+  W: "#f4f4f4", w: "#c0c8d8", K: "#101018",
+  R: "#e84040", r: "#a02828", O: "#f89838", Y: "#f8e048",
+  G: "#40c848", g: "#207828", B: "#4890f8", b: "#2850a0",
+  C: "#48d8e8", P: "#e858c8", p: "#9048d0", N: "#8a5a30", n: "#5a3a1c",
+  S: "#a8b0c0", s: "#606878", F: "#ffb090", D: "#70e070",
+};
+const SPR = {
+  bot: [
+    "..CCCC..",
+    ".CWWWWC.",
+    ".CWKWKC.",
+    ".SSSSSS.",
+    "BBBYYBBB",
+    ".BBBBBB.",
+    ".B.BB.B.",
+    "..O..O..",
+  ],
+  bot2: [
+    "..CCCC..",
+    ".CWWWWC.",
+    ".CWKWKC.",
+    ".SSSSSS.",
+    "BBBYYBBB",
+    ".BBBBBB.",
+    ".B.BB.B.",
+    ".O.OO.O.",
+  ],
+  boy: [
+    "..YYY...",
+    "..FKF...",
+    "..FFF...",
+    ".BBBB...",
+    "B.BB.B..",
+    "..BB....",
+    "..nn....",
+    ".n..n...",
+  ],
+  girl: [
+    ".OOOO...",
+    ".OFKF...",
+    ".OFFF...",
+    ".PPPP...",
+    "P.PP.P..",
+    ".PPPP...",
+    "..KK....",
+    ".K..K...",
+  ],
+  pet: [
+    "........",
+    "......GG",
+    ".....GKG",
+    "GG..GGG.",
+    ".GGGGG..",
+    ".GGGG...",
+    ".G..G...",
+    ".g..g...",
+  ],
+  creeper: [
+    "........",
+    "..pppp..",
+    ".pPKKPp.",
+    "pPPPPPPp",
+    ".p.pp.p.",
+    "p..pp..p",
+    ".p....p.",
+    "........",
+  ],
+  dart: [
+    "........",
+    "R.......",
+    "RRR.....",
+    "RRRRRRY.",
+    "RRRRRRYY",
+    "RRRRRRY.",
+    "RRR.....",
+    "R.......",
+  ],
+  magnet: [
+    "RR....RR",
+    "RR....RR",
+    "WW....WW",
+    "RR....RR",
+    "RRR..RRR",
+    ".RRRRRR.",
+    "..RRRR..",
+    "........",
+  ],
+  axe: [
+    "...N....",
+    "...NSS..",
+    "...NSSS.",
+    "...NSSS.",
+    "...NSS..",
+    "...N....",
+    "...N....",
+    "...N....",
+  ],
+  slab: [
+    "........",
+    "........",
+    ".ssssss.",
+    "sSSSSSSs",
+    "sSSSSSSs",
+    ".ssssss.",
+    "........",
+    "........",
+  ],
+};
+function drawSprite(name, x, y, scale, flip) {
+  const rows = SPR[name];
+  x |= 0; y |= 0;
+  for (let j = 0; j < rows.length; j++) {
+    const row = rows[j];
+    for (let i = 0; i < row.length; i++) {
+      const c = PAL[row[i]];
+      if (!c) continue;
+      const px = flip ? (row.length - 1 - i) : i;
+      ctx.fillStyle = c;
+      ctx.fillRect(x + px * scale, y + j * scale, scale, scale);
+    }
+  }
+}
+
+/* ---------------- level generation ---------------- */
+const LEVEL_HUES = ["#b04030", "#3060b0", "#308050", "#804090", "#a07020"];
+const LEVEL_HUES_D = ["#702018", "#183468", "#184830", "#482058", "#5c3c10"];
+let grid = [];      // grid[y][x] = 1 solid
+let floorRows = []; // rows that have walkable floors
+
+function genLevel(n) {
+  const rnd = mulberry32(0xD201 + n * 7919);
+  grid = Array.from({ length: ROWS }, () => new Array(COLS).fill(0));
+  for (let x = 0; x < COLS; x++) { grid[0][x] = 1; grid[ROWS - 1][x] = 1; }
+  floorRows = [4, 8, 12, 16, 20];
+  for (const y of floorRows) {
+    for (let x = 0; x < COLS; x++) grid[y][x] = 1;
+    const gaps = 4 + ((rnd() * 2) | 0);            // 4-5 shafts per floor
+    for (let g = 0; g < gaps; g++) {
+      const gw = 2 + ((rnd() * 2) | 0);            // width 2-3
+      const gx = (rnd() * COLS) | 0;
+      for (let k = 0; k < gw; k++) grid[y][(gx + k) % COLS] = 0;
+    }
+  }
+  // a few short wall stubs hanging from floors to break sight-lines
+  for (let i = 0; i < 6; i++) {
+    const y = floorRows[(rnd() * floorRows.length) | 0];
+    const x = (rnd() * COLS) | 0;
+    if (grid[y][x] && y + 1 < ROWS - 1) { grid[y + 1][x] = 1; grid[y + 2] && rnd() < 0.5 && (grid[y + 2][x] = 1); }
+  }
+  return rnd;
+}
+function solidAt(px, py) {          // pixel coords, x wraps
+  const tx = ((Math.floor(px / TILE) % COLS) + COLS) % COLS;
+  const ty = Math.floor(py / TILE);
+  if (ty < 0 || ty >= ROWS) return true;
+  return grid[ty][tx] === 1;
+}
+function boxHitsWall(x, y, w, h) {
+  return solidAt(x, y) || solidAt(x + w - 1, y) || solidAt(x, y + h - 1) || solidAt(x + w - 1, y + h - 1) ||
+         solidAt(x + w / 2, y) || solidAt(x + w / 2, y + h - 1);
+}
+const wrapX = x => ((x % W) + W) % W;
+
+/* ---------------- game state ---------------- */
+const G = {
+  state: "title",      // title | playing | dying | clear | gameover
+  level: 1, score: 0, lives: 3,
+  hi: +(localStorage.getItem("drol83hi") || 0),
+  frame: 0, stateTimer: 0,
+  player: null, bolts: [], kids: [], enemies: [], fallers: [], magnet: null, parts: [],
+  rescued: 0, spawnClock: 0, invuln: 0, fireHeld: false, rnd: Math.random,
+};
+
+function spawnFloorSpot(rnd, forbidNearPlayer) {
+  for (let tries = 0; tries < 200; tries++) {
+    const y = floorRows[(rnd() * floorRows.length) | 0];
+    const x = (rnd() * COLS) | 0;
+    if (grid[y][x] === 1 && grid[y - 1][x] === 0 && grid[y - 2][x] === 0) {
+      const px = x * TILE, py = (y - 1) * TILE;
+      if (forbidNearPlayer && G.player && Math.abs(px - G.player.x) < 80 && Math.abs(py - G.player.y) < 48) continue;
+      return { x: px, y: py };
+    }
+  }
+  return { x: TILE * 2, y: (floorRows[0] - 1) * TILE };
+}
+
+function startLevel(n) {
+  const rnd = genLevel(n);
+  G.rnd = rnd;
+  G.bolts = []; G.enemies = []; G.fallers = []; G.parts = []; G.magnet = null;
+  G.rescued = 0; G.spawnClock = 0;
+  G.player = { x: W / 2 - 8, y: TILE * 2 + 4, w: 13, h: 13, face: 1, anim: 0 };
+  G.invuln = 90;
+  G.kids = [];
+  const variants = ["boy", "girl", "pet"];
+  for (let i = 0; i < 3; i++) {
+    const s = spawnFloorSpot(rnd, false);
+    G.kids.push({ x: s.x, y: s.y, w: 12, h: 15, dir: rnd() < 0.5 ? -1 : 1, vy: 0, variant: variants[i], anim: 0 });
+  }
+}
+
+function resetGame() {
+  G.level = 1; G.score = 0; G.lives = 3;
+  startLevel(1);
+  G.state = "playing";
+}
+
+function addScore(n) {
+  G.score += n;
+  if (G.score > G.hi) { G.hi = G.score; localStorage.setItem("drol83hi", G.hi); }
+}
+
+function puff(x, y, color, n) {
+  for (let i = 0; i < n; i++) {
+    G.parts.push({ x, y, vx: (Math.random() - 0.5) * 3, vy: (Math.random() - 0.5) * 3 - 0.5, life: 20 + Math.random() * 15, c: color });
+  }
+}
+
+/* ---------------- movement helpers ---------------- */
+function moveAxis(e, dx, dy) {
+  const step = 1;
+  let moved = 0;
+  const total = Math.abs(dx || dy), sx = Math.sign(dx), sy = Math.sign(dy);
+  for (let i = 0; i < total; i += step) {
+    const s = Math.min(step, total - i);
+    const nx = e.x + sx * s, ny = e.y + sy * s;
+    if (boxHitsWall(nx, ny, e.w, e.h)) break;
+    e.x = nx; e.y = ny; moved += s;
+  }
+  e.x = wrapX(e.x);
+  return moved;
+}
+
+/* walkers (kids & creepers): patrol floors, tumble down shafts */
+function walkerStep(e, speed) {
+  e.anim++;
+  const onFloor = boxHitsWall(e.x, e.y + e.h, e.w, 1);
+  if (!onFloor) {
+    e.vy = Math.min(3, e.vy + 0.18);
+    if (!moveAxis(e, 0, e.vy)) e.vy = 0;
+    return;
+  }
+  e.vy = 0;
+  if (!moveAxis(e, e.dir * speed, 0)) e.dir *= -1;
+}
+
+/* ---------------- per-frame update ---------------- */
+function difficulty() {
+  return {
+    spawnEvery: Math.max(45, 130 - G.level * 14),
+    maxEnemies: Math.min(8, 3 + G.level),
+    fallEvery: Math.max(50, 120 - G.level * 12),
+    dartSpeed: 1.5 + G.level * 0.18,
+    creepSpeed: 0.8 + G.level * 0.08,
+  };
+}
+
+function killPlayer() {
+  if (G.invuln > 0 || G.state !== "playing") return;
+  sfx.die();
+  puff(G.player.x + 6, G.player.y + 6, "#f4f4f4", 22);
+  puff(G.player.x + 6, G.player.y + 6, "#e84040", 14);
+  G.state = "dying"; G.stateTimer = 70;
+}
+
+function updatePlaying() {
+  const D = difficulty();
+  const P = G.player;
+  P.anim++;
+  if (G.invuln > 0) G.invuln--;
+
+  // player flight
+  const SPD = 2.3;
+  let dx = (keys.right ? SPD : 0) - (keys.left ? SPD : 0);
+  let dy = (keys.down ? SPD : 0) - (keys.up ? SPD : 0);
+  if (dx) P.face = Math.sign(dx);
+  // magnet drag — the signature menace
+  if (G.magnet) {
+    const m = G.magnet;
+    const mdx = ((m.x + 8 - (P.x + P.w / 2)) + W * 1.5) % W - W / 2;
+    if (Math.abs(m.y - P.y) < 56 && Math.abs(mdx) < 150) {
+      dx += Math.sign(mdx) * 1.5;
+      if (G.frame % 9 === 0) sfx.magnet();
+    }
+  }
+  if (dx) moveAxis(P, dx, 0);
+  if (dy) moveAxis(P, 0, dy);
+
+  // firing (one shot per press, max 2 bolts)
+  if (keys.fire && !G.fireHeld && G.bolts.length < 2) {
+    G.bolts.push({ x: P.x + P.w / 2 + P.face * 8, y: P.y + 6, vx: P.face * 6.5, dist: 0 });
+    sfx.shoot();
+  }
+  G.fireHeld = keys.fire;
+
+  // bolts
+  for (let i = G.bolts.length - 1; i >= 0; i--) {
+    const b = G.bolts[i];
+    b.x = wrapX(b.x + b.vx); b.dist += Math.abs(b.vx);
+    if (b.dist > 340 || solidAt(b.x, b.y)) { G.bolts.splice(i, 1); continue; }
+  }
+
+  // kids
+  for (let i = G.kids.length - 1; i >= 0; i--) {
+    const k = G.kids[i];
+    walkerStep(k, 0.55);
+    if (rectHit(P, k)) {
+      G.kids.splice(i, 1); G.rescued++;
+      addScore(500); sfx.rescue();
+      puff(k.x + 6, k.y + 6, "#f8e048", 16);
+    }
+  }
+  if (G.rescued >= 3 && G.kids.length === 0) {
+    G.state = "clear"; G.stateTimer = 150; sfx.level();
+    addScore(1000 + G.level * 250);
+    return;
+  }
+
+  // spawn enemies
+  G.spawnClock++;
+  if (G.spawnClock % D.spawnEvery === 0 && G.enemies.length < D.maxEnemies) {
+    const roll = Math.random();
+    if (roll < 0.5) {
+      const s = spawnFloorSpot(G.rnd, true);
+      G.enemies.push({ kind: "creeper", x: s.x, y: s.y + 3, w: 13, h: 11, dir: Math.random() < 0.5 ? -1 : 1, vy: 0, hp: 1, anim: 0 });
+    } else {
+      const fromLeft = Math.random() < 0.5;
+      const rowBand = floorRows[(Math.random() * floorRows.length) | 0];
+      G.enemies.push({
+        kind: "dart", x: fromLeft ? -20 : W + 4, y: (rowBand - 2) * TILE + (Math.random() * 12 - 6),
+        w: 14, h: 8, vx: (fromLeft ? 1 : -1) * D.dartSpeed, hp: 1, anim: 0, y0: 0,
+      });
+      G.enemies[G.enemies.length - 1].y0 = G.enemies[G.enemies.length - 1].y;
+    }
+  }
+  // magnet appears occasionally, latched under a floor
+  if (!G.magnet && G.spawnClock > 0 && G.spawnClock % 480 === 240) {
+    for (let t = 0; t < 100; t++) {
+      const y = floorRows[(Math.random() * floorRows.length) | 0];
+      const x = (Math.random() * COLS) | 0;
+      if (grid[y][x] === 1 && grid[y + 1] && grid[y + 1][x] === 0 && grid[y + 2] && grid[y + 2][x] === 0) {
+        G.magnet = { x: x * TILE, y: (y + 1) * TILE, w: 16, h: 14, hp: 3, flash: 0 };
+        break;
+      }
+    }
+  }
+  // falling hazards rain down the shafts
+  if (G.frame % D.fallEvery === 0) {
+    const col = (Math.random() * COLS) | 0;
+    const shootable = Math.random() < 0.55;
+    G.fallers.push({ x: col * TILE + 2, y: TILE + 2, w: 12, h: 12, vy: 0.5, kind: shootable ? "axe" : "slab" });
+  }
+
+  // enemies
+  for (let i = G.enemies.length - 1; i >= 0; i--) {
+    const e = G.enemies[i];
+    e.anim++;
+    if (e.kind === "creeper") {
+      walkerStep(e, D.creepSpeed);
+    } else { // dart — flies straight through everything, bobbing
+      e.x += e.vx;
+      e.y = e.y0 + Math.sin(e.anim * 0.12) * 5;
+      if (e.x < -30 || e.x > W + 30) { G.enemies.splice(i, 1); continue; }
+    }
+    if (rectHit(P, e)) killPlayer();
+  }
+
+  // fallers
+  for (let i = G.fallers.length - 1; i >= 0; i--) {
+    const f = G.fallers[i];
+    f.vy = Math.min(3.4, f.vy + 0.12);
+    f.y += f.vy;
+    if (boxHitsWall(f.x, f.y + f.h, f.w, 1)) {
+      if (f.y < H) sfx.thud();
+      puff(f.x + 6, f.y + f.h, "#a8b0c0", 5);
+      G.fallers.splice(i, 1); continue;
+    }
+    if (rectHit(P, f)) killPlayer();
+  }
+
+  // magnet contact
+  if (G.magnet) {
+    if (G.magnet.flash > 0) G.magnet.flash--;
+    if (rectHit(P, G.magnet)) killPlayer();
+  }
+
+  // bolt hits
+  for (let i = G.bolts.length - 1; i >= 0; i--) {
+    const b = G.bolts[i];
+    const bb = { x: b.x - 3, y: b.y - 2, w: 7, h: 5 };
+    let used = false;
+    for (let j = G.enemies.length - 1; j >= 0 && !used; j--) {
+      const e = G.enemies[j];
+      if (rectHit(bb, e)) {
+        used = true; e.hp--;
+        if (e.hp <= 0) {
+          addScore(e.kind === "dart" ? 150 : 100);
+          puff(e.x + 7, e.y + 5, e.kind === "dart" ? "#e84040" : "#9048d0", 12);
+          sfx.hit();
+          G.enemies.splice(j, 1);
+        }
+      }
+    }
+    for (let j = G.fallers.length - 1; j >= 0 && !used; j--) {
+      const f = G.fallers[j];
+      if (rectHit(bb, f)) {
+        used = true;
+        if (f.kind === "axe") { addScore(50); puff(f.x + 6, f.y + 6, "#a8b0c0", 8); sfx.hit(); G.fallers.splice(j, 1); }
+        else sfx.clank(); // slabs shrug it off
+      }
+    }
+    if (!used && G.magnet && rectHit(bb, G.magnet)) {
+      used = true; G.magnet.hp--; G.magnet.flash = 8; sfx.clank();
+      if (G.magnet.hp <= 0) {
+        addScore(300); puff(G.magnet.x + 8, G.magnet.y + 7, "#e84040", 16); sfx.hit();
+        G.magnet = null;
+      }
+    }
+    if (used) G.bolts.splice(i, 1);
+  }
+
+  // particles
+  for (let i = G.parts.length - 1; i >= 0; i--) {
+    const p = G.parts[i];
+    p.x += p.vx; p.y += p.vy; p.vy += 0.05; p.life--;
+    if (p.life <= 0) G.parts.splice(i, 1);
+  }
+}
+
+function rectHit(a, b) {
+  // wrap-aware on x
+  let dx = Math.abs((a.x + a.w / 2) - (b.x + b.w / 2));
+  dx = Math.min(dx, W - dx);
+  const dy = Math.abs((a.y + a.h / 2) - (b.y + b.h / 2));
+  return dx < (a.w + b.w) / 2 && dy < (a.h + b.h) / 2;
+}
+
+/* ---------------- rendering ---------------- */
+function drawBricks() {
+  const hue = LEVEL_HUES[(G.level - 1) % LEVEL_HUES.length];
+  const dark = LEVEL_HUES_D[(G.level - 1) % LEVEL_HUES_D.length];
+  for (let y = 0; y < ROWS; y++) {
+    for (let x = 0; x < COLS; x++) {
+      if (grid[y][x] !== 1) continue;
+      const px = x * TILE, py = y * TILE + HUD_H;
+      ctx.fillStyle = hue;
+      ctx.fillRect(px, py, TILE, TILE);
+      ctx.fillStyle = dark;
+      ctx.fillRect(px, py + TILE - 2, TILE, 2);
+      ctx.fillRect(px + ((y % 2) ? 7 : 0), py, 2, TILE - 2);
+      ctx.fillRect(px, py + 6, TILE, 2);
+    }
+  }
+}
+function drawHUD() {
+  ctx.fillStyle = "#05050c";
+  ctx.fillRect(0, 0, W, HUD_H);
+  ctx.fillStyle = "#23233a";
+  ctx.fillRect(0, HUD_H - 2, W, 2);
+  ctx.font = "bold 14px 'Courier New', monospace";
+  ctx.textBaseline = "top";
+  ctx.fillStyle = "#9be89b";
+  ctx.fillText("SCORE " + String(G.score).padStart(6, "0"), 10, 6);
+  ctx.fillStyle = "#f8e048";
+  ctx.fillText("HI " + String(G.hi).padStart(6, "0"), 10, 22);
+  ctx.fillStyle = "#48d8e8";
+  ctx.fillText("LEVEL " + G.level, 190, 6);
+  ctx.fillStyle = "#e84040";
+  ctx.fillText("LIVES", 190, 22);
+  for (let i = 0; i < G.lives; i++) drawSprite("bot", 250 + i * 20, 22, 2 / 8 * 6, false);
+  ctx.fillStyle = "#c0c8d8";
+  ctx.fillText("TO RESCUE:", 400, 6);
+  const remaining = G.kids.map(k => k.variant);
+  const all = ["boy", "girl", "pet"];
+  let ix = 0;
+  for (const v of all) {
+    if (G.state !== "title" && remaining.includes(v)) drawSprite(v, 510 + ix * 26, 4, 2, false);
+    else { ctx.fillStyle = "#3a3a5c"; ctx.fillText("✓", 512 + ix * 26, 8); }
+    ix++;
+  }
+}
+function drawEntities() {
+  const P = G.player;
+  // kids
+  for (const k of G.kids) {
+    const bob = (k.anim >> 4) % 2;
+    drawSprite(k.variant, k.x - 2, k.y + HUD_H - bob, 2, k.dir < 0);
+  }
+  // enemies
+  for (const e of G.enemies) {
+    if (e.kind === "creeper") drawSprite("creeper", e.x - 1, e.y + HUD_H - 3 + ((e.anim >> 3) % 2), 2, e.dir < 0);
+    else drawSprite("dart", e.x - 1, e.y + HUD_H - 4, 2, e.vx < 0);
+  }
+  // fallers
+  for (const f of G.fallers) drawSprite(f.kind, f.x - 2, f.y + HUD_H - 2, 2, false);
+  // magnet
+  if (G.magnet) {
+    const m = G.magnet;
+    if (m.flash % 4 < 2) drawSprite("magnet", m.x, m.y + HUD_H, 2, false);
+    // crackling field
+    ctx.strokeStyle = "rgba(72,216,232," + (0.25 + 0.15 * Math.sin(G.frame * 0.3)) + ")";
+    ctx.beginPath();
+    const cx = m.x + 8, cy = m.y + HUD_H + 10;
+    for (let a = 0; a < 3; a++) {
+      const r = 14 + a * 9 + Math.sin(G.frame * 0.2 + a) * 2;
+      ctx.moveTo(cx + r, cy);
+      ctx.arc(cx, cy, r, 0, Math.PI);
+    }
+    ctx.stroke();
+  }
+  // bolts
+  ctx.fillStyle = "#f8e048";
+  for (const b of G.bolts) { ctx.fillRect(b.x - 4, b.y, 8, 3); ctx.fillStyle = "#fff"; ctx.fillRect(b.x - 1, b.y + 1, 2, 1); ctx.fillStyle = "#f8e048"; }
+  // player
+  if (G.state !== "dying" && P) {
+    if (G.invuln <= 0 || (G.frame >> 2) % 2 === 0) {
+      drawSprite((G.frame >> 3) % 2 ? "bot" : "bot2", P.x - 1, P.y + HUD_H - 1, 2, P.face < 0);
+    }
+  }
+  // particles
+  for (const p of G.parts) {
+    ctx.fillStyle = p.c;
+    ctx.globalAlpha = Math.min(1, p.life / 15);
+    ctx.fillRect(p.x, p.y + HUD_H, 3, 3);
+  }
+  ctx.globalAlpha = 1;
+}
+function centerText(txt, y, size, color) {
+  ctx.font = "bold " + size + "px 'Courier New', monospace";
+  ctx.textBaseline = "top";
+  ctx.fillStyle = color;
+  ctx.fillText(txt, (W - ctx.measureText(txt).width) / 2, y);
+}
+function drawScanlines() {
+  ctx.fillStyle = "rgba(0,0,0,0.13)";
+  for (let y = 0; y < H; y += 3) ctx.fillRect(0, y, W, 1);
+}
+
+function drawTitle() {
+  ctx.fillStyle = "#05050c"; ctx.fillRect(0, 0, W, H);
+  const t = G.frame;
+  centerText("D R O L  ' 8 3", 70, 44, "#48d8e8");
+  centerText("a from-scratch homage to the 1983 maze shooter", 125, 13, "#5b6b8a");
+  drawSprite("bot", W / 2 - 8 - 120, 180 + Math.sin(t * 0.05) * 4, 3, false);
+  drawSprite("creeper", W / 2 - 12 + 110, 184, 3, true);
+  centerText("FLY THE RESCUE-BOT THROUGH THE CATACOMBS", 240, 14, "#9be89b");
+  centerText("ZAP CREEPERS AND DARTS  ·  DODGE FALLING JUNK", 262, 14, "#9be89b");
+  centerText("BREAK THE MAGNET'S GRIP BEFORE IT REELS YOU IN", 284, 14, "#9be89b");
+  centerText("RESCUE THE BOY, THE GIRL AND THEIR PET", 306, 14, "#f8e048");
+  drawSprite("boy", W / 2 - 44, 330, 2, false);
+  drawSprite("girl", W / 2 - 8, 330, 2, false);
+  drawSprite("pet", W / 2 + 28, 330, 2, false);
+  if ((t >> 4) % 2) centerText("PRESS ENTER / TAP TO START", 380, 16, "#f4f4f4");
+  centerText("HI-SCORE " + String(G.hi).padStart(6, "0"), 410, 13, "#f8e048");
+}
+
+/* ---------------- main loop ---------------- */
+function tick() {
+  G.frame++;
+  if (G.state === "title") {
+    if (startPressed) { startPressed = false; resetGame(); }
+  } else if (G.state === "playing") {
+    updatePlaying();
+  } else if (G.state === "dying") {
+    for (let i = G.parts.length - 1; i >= 0; i--) {
+      const p = G.parts[i];
+      p.x += p.vx; p.y += p.vy; p.vy += 0.05; p.life--;
+      if (p.life <= 0) G.parts.splice(i, 1);
+    }
+    if (--G.stateTimer <= 0) {
+      G.lives--;
+      if (G.lives <= 0) { G.state = "gameover"; G.stateTimer = 200; }
+      else {
+        G.player.x = W / 2 - 8; G.player.y = TILE * 2 + 4;
+        G.invuln = 110; G.fallers = []; G.state = "playing";
+      }
+    }
+  } else if (G.state === "clear") {
+    if (--G.stateTimer <= 0) { G.level++; startLevel(G.level); G.state = "playing"; }
+  } else if (G.state === "gameover") {
+    if (--G.stateTimer <= 0 || startPressed) { startPressed = false; G.state = "title"; }
+  }
+  startPressed = false;
+
+  // render
+  if (G.state === "title") {
+    drawTitle();
+  } else {
+    ctx.fillStyle = "#05050c"; ctx.fillRect(0, 0, W, H);
+    drawBricks();
+    drawEntities();
+    drawHUD();
+    if (G.state === "clear") {
+      centerText("SECTOR " + G.level + " CLEARED!", 190, 28, "#f8e048");
+      centerText("EVERYONE MADE IT HOME", 228, 15, "#9be89b");
+    }
+    if (G.state === "gameover") {
+      centerText("G A M E   O V E R", 190, 32, "#e84040");
+      centerText("FINAL SCORE " + G.score, 235, 16, "#f4f4f4");
+    }
+  }
+  drawScanlines();
+  requestAnimationFrame(tick);
+}
+startLevel(1);          // pre-generate so the title HUD has data
+G.state = "title";
+requestAnimationFrame(tick);
+</script>
+<!--/APP-->
+</body>
+</html>
