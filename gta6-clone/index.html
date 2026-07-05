@@ -1,0 +1,545 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Grand Theft Otto VI</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #0b0b12; overflow: hidden; height: 100%; }
+  canvas { display: block; }
+  #hud {
+    position: fixed; top: 12px; left: 12px; color: #fff;
+    font-family: "Segoe UI", Arial, sans-serif; user-select: none; pointer-events: none;
+    text-shadow: 0 1px 3px rgba(0,0,0,.8);
+  }
+  #cash { font-size: 22px; font-weight: 700; color: #7ee787; }
+  #stars { font-size: 20px; letter-spacing: 3px; color: #ffd33d; height: 26px; }
+  #healthbar {
+    width: 160px; height: 10px; background: rgba(255,255,255,.2);
+    border-radius: 5px; margin-top: 6px; overflow: hidden;
+  }
+  #healthfill { height: 100%; width: 100%; background: #f85149; border-radius: 5px; }
+  #mission {
+    position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%);
+    color: #fff; font-family: "Segoe UI", Arial, sans-serif; font-size: 16px;
+    background: rgba(0,0,0,.55); padding: 8px 18px; border-radius: 8px;
+    pointer-events: none; text-align: center; text-shadow: 0 1px 2px #000;
+  }
+  #toast {
+    position: fixed; top: 20%; left: 50%; transform: translateX(-50%);
+    color: #ffd33d; font-family: "Segoe UI", Arial, sans-serif; font-size: 28px;
+    font-weight: 800; pointer-events: none; opacity: 0; transition: opacity .3s;
+    text-shadow: 0 2px 6px #000;
+  }
+  #help {
+    position: fixed; top: 12px; right: 190px; color: rgba(255,255,255,.75);
+    font-family: "Segoe UI", Arial, sans-serif; font-size: 12px; text-align: right;
+    pointer-events: none; text-shadow: 0 1px 2px #000; line-height: 1.5;
+  }
+  #minimap {
+    position: fixed; top: 12px; right: 12px; border: 2px solid rgba(255,255,255,.35);
+    border-radius: 6px; background: #10131a;
+  }
+  #splash {
+    position: fixed; inset: 0; background: radial-gradient(ellipse at center, #2a1a3a 0%, #0b0b12 75%);
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    color: #fff; font-family: "Segoe UI", Arial, sans-serif; z-index: 10; cursor: pointer;
+  }
+  #splash h1 {
+    font-size: 64px; margin: 0 0 6px;
+    background: linear-gradient(180deg, #ff7ac3, #ffd33d);
+    -webkit-background-clip: text; background-clip: text; color: transparent;
+    font-style: italic; letter-spacing: 2px;
+  }
+  #splash h2 { font-weight: 300; margin: 0 0 30px; color: #9ecbff; }
+  #splash p { color: rgba(255,255,255,.7); margin: 4px; }
+  #splash .start { margin-top: 30px; font-size: 20px; color: #7ee787; animation: pulse 1.2s infinite; }
+  @keyframes pulse { 50% { opacity: .4; } }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<canvas id="minimap" width="160" height="160"></canvas>
+<div id="hud">
+  <div id="cash">$0</div>
+  <div id="stars"></div>
+  <div id="healthbar"><div id="healthfill"></div></div>
+</div>
+<div id="help">WASD / arrows — move & drive<br>E — enter / exit car<br>Space — handbrake</div>
+<div id="mission"></div>
+<div id="toast"></div>
+<div id="splash">
+  <h1>GRAND THEFT OTTO VI</h1>
+  <h2>Welcome to Vice Bay</h2>
+  <p>Steal cars. Run deliveries. Dodge the cops.</p>
+  <p>An original open-source homage — no Rockstar assets were harmed.</p>
+  <div class="start">— click or press any key to start —</div>
+</div>
+<script>
+"use strict";
+// ============================================================ setup
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+const mm = document.getElementById("minimap");
+const mmctx = mm.getContext("2d");
+function resize() { canvas.width = innerWidth; canvas.height = innerHeight; }
+addEventListener("resize", resize); resize();
+
+const TAU = Math.PI * 2;
+const TILE = 64;                    // world tile size in px
+const GRID = 40;                    // city is GRID x GRID tiles
+const WORLD = TILE * GRID;
+
+const rand = (a, b) => a + Math.random() * (b - a);
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const dist = (ax, ay, bx, by) => Math.hypot(ax - bx, ay - by);
+const angDiff = (a, b) => { let d = (b - a) % TAU; if (d > Math.PI) d -= TAU; if (d < -Math.PI) d += TAU; return d; };
+
+// ============================================================ city map
+// tile types: 0 road, 1 building block, 2 park, 3 water
+const map = [];
+const ROAD_EVERY = 5; // road every 5th row/col
+for (let y = 0; y < GRID; y++) {
+  map[y] = [];
+  for (let x = 0; x < GRID; x++) {
+    if (x % ROAD_EVERY === 0 || y % ROAD_EVERY === 0) map[y][x] = 0;
+    else map[y][x] = 1;
+  }
+}
+// carve a couple of parks and a waterfront
+for (let y = 0; y < GRID; y++) for (let x = 0; x < GRID; x++) {
+  if (map[y][x] === 1 && x >= 11 && x <= 14 && y >= 11 && y <= 14) map[y][x] = 2;
+  if (map[y][x] === 1 && x >= 26 && x <= 29 && y >= 21 && y <= 24) map[y][x] = 2;
+  if (y >= GRID - 3 && map[y][x] !== 0) map[y][x] = 3; // south waterfront
+}
+const tileAt = (px, py) => {
+  const tx = Math.floor(px / TILE), ty = Math.floor(py / TILE);
+  if (tx < 0 || ty < 0 || tx >= GRID || ty >= GRID) return 3;
+  return map[ty][tx];
+};
+const isSolid = t => t === 1 || t === 3;
+
+// per-building deterministic style
+function hash(x, y) { let h = (x * 374761393 + y * 668265263) >>> 0; h = (h ^ (h >> 13)) * 1274126177 >>> 0; return (h ^ (h >> 16)) / 4294967295; }
+const BUILDING_COLORS = ["#3d4455", "#4a3f52", "#54424a", "#3f4d57", "#494f43", "#5a4a63"];
+
+// road-center helper: nearest road lane coordinate
+function snapRoad(v) { return (Math.round(v / TILE / ROAD_EVERY) * ROAD_EVERY + 0.5) * TILE; }
+
+// ============================================================ entities
+const keys = {};
+addEventListener("keydown", e => { keys[e.code] = true; if (["ArrowUp","ArrowDown","ArrowLeft","ArrowRight","Space"].includes(e.code)) e.preventDefault(); });
+addEventListener("keyup", e => keys[e.code] = false);
+
+const CAR_COLORS = ["#e05555", "#5577e0", "#e0b855", "#57c785", "#c47ae0", "#e08a55", "#9aa5b1", "#ddd8c9"];
+
+function makeCar(x, y, angle, color, isPolice = false) {
+  return {
+    x, y, angle, speed: 0, color: color || CAR_COLORS[Math.floor(Math.random() * CAR_COLORS.length)],
+    w: 46, h: 24, police: isPolice, driver: isPolice ? "police" : (Math.random() < 0.5 ? "ai" : null),
+    aiDir: angle, hp: 100, sirenPhase: Math.random() * TAU,
+  };
+}
+
+const cars = [];
+// parked + traffic cars along roads
+for (let i = 0; i < 45; i++) {
+  const horiz = Math.random() < 0.5;
+  const lane = Math.floor(rand(0, GRID / ROAD_EVERY)) * ROAD_EVERY + 0.5;
+  const along = rand(2, GRID - 2);
+  const x = horiz ? along * TILE : lane * TILE;
+  const y = horiz ? lane * TILE : along * TILE;
+  if (tileAt(x, y) !== 0) continue;
+  const c = makeCar(x, y, horiz ? (Math.random() < .5 ? 0 : Math.PI) : (Math.random() < .5 ? Math.PI/2 : -Math.PI/2));
+  cars.push(c);
+}
+
+const peds = [];
+for (let i = 0; i < 70; i++) {
+  let x, y, tries = 0;
+  do { x = rand(TILE, WORLD - TILE); y = rand(TILE, WORLD - TILE); tries++; } while (tileAt(x, y) !== 0 && tries < 30);
+  peds.push({ x, y, angle: rand(0, TAU), speed: rand(18, 34), alive: true, panic: 0,
+              skin: ["#e8b88a","#c68655","#8a5a33","#f0c9a0"][Math.floor(Math.random()*4)],
+              shirt: CAR_COLORS[Math.floor(Math.random()*CAR_COLORS.length)] });
+}
+
+const player = {
+  x: snapRoad(WORLD / 2), y: snapRoad(WORLD / 2), angle: 0, speed: 0,
+  onFoot: true, car: null, hp: 100, cash: 0, wanted: 0, wantedCooldown: 0,
+};
+
+// mission: delivery checkpoints
+let mission = null;
+function newMission() {
+  let x, y, tries = 0;
+  do {
+    x = snapRoad(rand(TILE * 3, WORLD - TILE * 3));
+    y = snapRoad(rand(TILE * 3, WORLD - TILE * 4));
+    tries++;
+  } while ((tileAt(x, y) !== 0 || dist(x, y, player.x, player.y) < TILE * 6) && tries < 40);
+  mission = { x, y, reward: 150 + Math.floor(dist(x, y, player.x, player.y) / TILE) * 5 };
+  document.getElementById("mission").textContent =
+    "DELIVERY: drive to the yellow marker — reward $" + mission.reward;
+}
+
+let toastTimer = 0;
+function toast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg; el.style.opacity = 1; toastTimer = 2.2;
+}
+
+// ============================================================ crime & police
+function raiseWanted(amount) {
+  player.wanted = clamp(player.wanted + amount, 0, 5);
+  player.wantedCooldown = 12; // seconds until decay starts
+  if (player.wanted >= 1 && !cars.some(c => c.police)) spawnPolice();
+}
+function spawnPolice() {
+  const edge = Math.floor(rand(0, 4));
+  const lane = snapRoad(rand(TILE * 2, WORLD - TILE * 2));
+  let x = lane, y = lane, ang = 0;
+  if (edge === 0) { y = TILE * 0.5; ang = Math.PI / 2; }
+  if (edge === 1) { y = WORLD - TILE * 3.5; ang = -Math.PI / 2; }
+  if (edge === 2) { x = TILE * 0.5; ang = 0; }
+  if (edge === 3) { x = WORLD - TILE * 0.5; ang = Math.PI; }
+  const p = makeCar(x, y, ang, "#f0f0f5", true);
+  cars.push(p);
+}
+
+// ============================================================ physics
+function moveWithCollision(ent, dx, dy) {
+  // axis-separated so we can slide along walls
+  if (!isSolid(tileAt(ent.x + dx, ent.y))) ent.x += dx; else ent.speed *= 0.4;
+  if (!isSolid(tileAt(ent.x, ent.y + dy))) ent.y += dy; else ent.speed *= 0.4;
+  ent.x = clamp(ent.x, 10, WORLD - 10);
+  ent.y = clamp(ent.y, 10, WORLD - 10);
+}
+
+function updateCarDriving(car, throttle, steer, brake, dt) {
+  const MAXF = car.police ? 340 : 320, MAXR = -90;
+  if (throttle > 0) car.speed += 260 * dt;
+  else if (throttle < 0) car.speed -= (car.speed > 0 ? 420 : 160) * dt;
+  else car.speed *= (1 - 1.2 * dt);
+  if (brake) car.speed *= (1 - 4 * dt);
+  car.speed = clamp(car.speed, MAXR, MAXF);
+  const grip = clamp(Math.abs(car.speed) / 55, 0, 1);
+  car.angle += steer * 2.4 * grip * dt * Math.sign(car.speed || 1);
+  moveWithCollision(car, Math.cos(car.angle) * car.speed * dt, Math.sin(car.angle) * car.speed * dt);
+}
+
+function nearestCar(x, y, maxD) {
+  let best = null, bd = maxD;
+  for (const c of cars) {
+    const d = dist(x, y, c.x, c.y);
+    if (d < bd) { bd = d; best = c; }
+  }
+  return best;
+}
+
+let ePressed = false;
+function update(dt) {
+  toastTimer -= dt;
+  if (toastTimer < 0) document.getElementById("toast").style.opacity = 0;
+
+  const up = keys.KeyW || keys.ArrowUp, down = keys.KeyS || keys.ArrowDown;
+  const left = keys.KeyA || keys.ArrowLeft, right = keys.KeyD || keys.ArrowRight;
+
+  // -------- enter / exit car
+  if (keys.KeyE && !ePressed) {
+    ePressed = true;
+    if (player.onFoot) {
+      const c = nearestCar(player.x, player.y, 55);
+      if (c && !c.police) {
+        player.onFoot = false; player.car = c; c.driver = "player";
+        if (c.hijacked !== true) { c.hijacked = true; raiseWanted(0.5); toast("CAR JACKED!"); }
+      } else if (c && c.police) {
+        toast("Better not steal a cop car... yet.");
+      }
+    } else {
+      const c = player.car;
+      player.onFoot = true; player.car = null; c.driver = null;
+      player.x = c.x + Math.cos(c.angle + Math.PI / 2) * 36;
+      player.y = c.y + Math.sin(c.angle + Math.PI / 2) * 36;
+      player.speed = 0;
+    }
+  }
+  if (!keys.KeyE) ePressed = false;
+
+  // -------- player movement
+  if (player.onFoot) {
+    let dx = 0, dy = 0;
+    if (up) dy -= 1; if (down) dy += 1; if (left) dx -= 1; if (right) dx += 1;
+    if (dx || dy) {
+      const l = Math.hypot(dx, dy); dx /= l; dy /= l;
+      player.angle = Math.atan2(dy, dx);
+      const sp = 110;
+      moveWithCollision(player, dx * sp * dt, dy * sp * dt);
+    }
+  } else {
+    const c = player.car;
+    updateCarDriving(c, up ? 1 : down ? -1 : 0, (right ? 1 : 0) - (left ? 1 : 0), keys.Space, dt);
+    player.x = c.x; player.y = c.y;
+  }
+
+  // -------- traffic AI
+  for (const c of cars) {
+    if (c.driver === "ai") {
+      // follow roads: keep going, turn at intersections if blocked ahead
+      const lookX = c.x + Math.cos(c.aiDir) * TILE * 0.9;
+      const lookY = c.y + Math.sin(c.aiDir) * TILE * 0.9;
+      if (isSolid(tileAt(lookX, lookY))) {
+        const turns = [c.aiDir + Math.PI / 2, c.aiDir - Math.PI / 2, c.aiDir + Math.PI];
+        for (const t of turns) {
+          if (!isSolid(tileAt(c.x + Math.cos(t) * TILE, c.y + Math.sin(t) * TILE))) { c.aiDir = t; break; }
+        }
+      }
+      const steer = clamp(angDiff(c.angle, c.aiDir) * 2, -1, 1);
+      updateCarDriving(c, 0.35, steer, false, dt);
+    } else if (c.driver === "police" && player.wanted >= 1) {
+      const targetAng = Math.atan2(player.y - c.y, player.x - c.x);
+      const steer = clamp(angDiff(c.angle, targetAng) * 2.5, -1, 1);
+      const d = dist(c.x, c.y, player.x, player.y);
+      updateCarDriving(c, d > 70 ? 1 : 0.1, steer, d < 60, dt);
+      c.sirenPhase += dt * 8;
+      // ram damage / busting
+      if (d < 45) {
+        if (player.onFoot) {
+          player.hp -= 25 * dt;
+        } else {
+          player.car.hp -= 30 * dt;
+          player.hp -= 6 * dt;
+        }
+      }
+    } else if (c.driver === "police") {
+      // no wanted level: cruise
+      c.driver = "police"; // stays police, wanders like ai
+      const steer = clamp(angDiff(c.angle, c.aiDir) * 2, -1, 1);
+      const lookX = c.x + Math.cos(c.aiDir) * TILE * 0.9;
+      const lookY = c.y + Math.sin(c.aiDir) * TILE * 0.9;
+      if (isSolid(tileAt(lookX, lookY))) c.aiDir += Math.PI / 2;
+      updateCarDriving(c, 0.3, steer, false, dt);
+    }
+  }
+
+  // -------- car vs car collisions (cheap circle push)
+  for (let i = 0; i < cars.length; i++) for (let j = i + 1; j < cars.length; j++) {
+    const a = cars[i], b = cars[j];
+    const d = dist(a.x, a.y, b.x, b.y);
+    if (d < 40 && d > 0.01) {
+      const push = (40 - d) / 2, nx = (b.x - a.x) / d, ny = (b.y - a.y) / d;
+      a.x -= nx * push; a.y -= ny * push; b.x += nx * push; b.y += ny * push;
+      const impact = Math.abs(a.speed) + Math.abs(b.speed);
+      if (impact > 200) { a.hp -= 8; b.hp -= 8; }
+      a.speed *= 0.85; b.speed *= 0.85;
+      if ((a.driver === "player" || b.driver === "player") && impact > 150) {
+        const other = a.driver === "player" ? b : a;
+        if (other.police) raiseWanted(0.4 * dt * 60);
+      }
+    }
+  }
+
+  // -------- pedestrians
+  for (const p of peds) {
+    if (!p.alive) continue;
+    const pd = dist(p.x, p.y, player.x, player.y);
+    if (!player.onFoot && pd < 200 && Math.abs(player.car.speed) > 120) {
+      p.panic = 2; p.angle = Math.atan2(p.y - player.y, p.x - player.x);
+    }
+    p.panic = Math.max(0, p.panic - dt);
+    if (Math.random() < 0.01) p.angle += rand(-1, 1);
+    const sp = p.panic > 0 ? 90 : p.speed;
+    const nx = p.x + Math.cos(p.angle) * sp * dt, ny = p.y + Math.sin(p.angle) * sp * dt;
+    if (isSolid(tileAt(nx, ny))) p.angle += Math.PI / 2 + rand(-0.5, 0.5);
+    else { p.x = nx; p.y = ny; }
+    // run over
+    if (!player.onFoot && pd < 26 && Math.abs(player.car.speed) > 60) {
+      p.alive = false; raiseWanted(1); toast("PEDESTRIAN DOWN — the heat is on!");
+    }
+  }
+
+  // -------- wanted decay
+  if (player.wantedCooldown > 0) player.wantedCooldown -= dt;
+  else player.wanted = Math.max(0, player.wanted - dt * 0.15);
+  if (player.wanted < 0.5) {
+    // police give up & despawn extras
+    for (let i = cars.length - 1; i >= 0; i--) {
+      if (cars[i].police && dist(cars[i].x, cars[i].y, player.x, player.y) > TILE * 14) cars.splice(i, 1);
+    }
+  } else if (Math.floor(player.wanted) >= 2 && cars.filter(c => c.police).length < Math.floor(player.wanted)) {
+    if (Math.random() < 0.01) spawnPolice();
+  }
+
+  // -------- car destruction
+  if (player.car && player.car.hp <= 0) {
+    toast("CAR WRECKED!");
+    const c = player.car;
+    player.onFoot = true; player.car = null;
+    const idx = cars.indexOf(c); if (idx >= 0) cars.splice(idx, 1);
+    player.hp -= 20;
+  }
+
+  // -------- mission check
+  if (mission && dist(player.x, player.y, mission.x, mission.y) < 50 && !player.onFoot) {
+    player.cash += mission.reward;
+    toast("DELIVERY COMPLETE  +$" + mission.reward);
+    newMission();
+  }
+
+  // -------- death / busted
+  if (player.hp <= 0) {
+    toast("WASTED");
+    player.hp = 100; player.wanted = 0;
+    player.cash = Math.max(0, player.cash - 100);
+    if (player.car) { player.car.driver = null; player.car = null; }
+    player.onFoot = true;
+    player.x = snapRoad(WORLD / 2); player.y = snapRoad(WORLD / 2);
+    for (let i = cars.length - 1; i >= 0; i--) if (cars[i].police) cars.splice(i, 1);
+  }
+
+  // -------- HUD
+  document.getElementById("cash").textContent = "$" + player.cash;
+  document.getElementById("stars").textContent =
+    "★".repeat(Math.floor(player.wanted)) + "☆".repeat(5 - Math.floor(player.wanted));
+  document.getElementById("healthfill").style.width = clamp(player.hp, 0, 100) + "%";
+}
+
+// ============================================================ rendering
+function draw() {
+  const cw = canvas.width, ch = canvas.height;
+  const camX = clamp(player.x - cw / 2, 0, WORLD - cw);
+  const camY = clamp(player.y - ch / 2, 0, WORLD - ch);
+  ctx.fillStyle = "#22262e"; ctx.fillRect(0, 0, cw, ch);
+  ctx.save(); ctx.translate(-camX, -camY);
+
+  const x0 = Math.floor(camX / TILE), x1 = Math.ceil((camX + cw) / TILE);
+  const y0 = Math.floor(camY / TILE), y1 = Math.ceil((camY + ch) / TILE);
+  for (let ty = y0; ty <= y1; ty++) for (let tx = x0; tx <= x1; tx++) {
+    if (tx < 0 || ty < 0 || tx >= GRID || ty >= GRID) continue;
+    const t = map[ty][tx], px = tx * TILE, py = ty * TILE;
+    if (t === 0) {
+      ctx.fillStyle = "#2e3138"; ctx.fillRect(px, py, TILE, TILE);
+      // lane markings
+      ctx.fillStyle = "#d8c860";
+      const hRoad = ty % ROAD_EVERY === 0, vRoad = tx % ROAD_EVERY === 0;
+      if (hRoad && !vRoad) for (let i = 0; i < 3; i++) ctx.fillRect(px + i * 22 + 4, py + TILE / 2 - 1, 12, 2);
+      if (vRoad && !hRoad) for (let i = 0; i < 3; i++) ctx.fillRect(px + TILE / 2 - 1, py + i * 22 + 4, 2, 12);
+    } else if (t === 1) {
+      ctx.fillStyle = "#454b57"; ctx.fillRect(px, py, TILE, TILE); // sidewalk
+      const h = hash(tx, ty);
+      ctx.fillStyle = BUILDING_COLORS[Math.floor(h * BUILDING_COLORS.length)];
+      ctx.fillRect(px + 5, py + 5, TILE - 10, TILE - 10);
+      // windows
+      ctx.fillStyle = h > 0.5 ? "rgba(255,225,130,.5)" : "rgba(150,200,255,.28)";
+      for (let wy = 0; wy < 3; wy++) for (let wx = 0; wx < 3; wx++)
+        if (hash(tx * 7 + wx, ty * 13 + wy) > 0.4) ctx.fillRect(px + 12 + wx * 15, py + 12 + wy * 15, 7, 8);
+    } else if (t === 2) {
+      ctx.fillStyle = "#3a5c3a"; ctx.fillRect(px, py, TILE, TILE);
+      ctx.fillStyle = "#2f4d2f";
+      const h = hash(tx, ty);
+      ctx.beginPath(); ctx.arc(px + TILE * (0.3 + h * 0.4), py + TILE * (0.3 + h * 0.4), 10 + h * 8, 0, TAU); ctx.fill();
+    } else {
+      ctx.fillStyle = "#1d3d5c"; ctx.fillRect(px, py, TILE, TILE);
+      ctx.fillStyle = "rgba(255,255,255,.06)";
+      ctx.fillRect(px, py + ((ty * 13 + Math.floor(performance.now() / 400)) % TILE), TILE, 3);
+    }
+  }
+
+  // mission marker
+  if (mission) {
+    const pulse = 1 + Math.sin(performance.now() / 200) * 0.15;
+    ctx.strokeStyle = "#ffd33d"; ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.arc(mission.x, mission.y, 26 * pulse, 0, TAU); ctx.stroke();
+    ctx.fillStyle = "rgba(255,211,61,.25)";
+    ctx.beginPath(); ctx.arc(mission.x, mission.y, 26 * pulse, 0, TAU); ctx.fill();
+  }
+
+  // peds
+  for (const p of peds) {
+    if (!p.alive) {
+      ctx.fillStyle = "#7a2626"; ctx.beginPath(); ctx.ellipse(p.x, p.y, 10, 6, p.angle, 0, TAU); ctx.fill();
+      continue;
+    }
+    ctx.save(); ctx.translate(p.x, p.y); ctx.rotate(p.angle);
+    ctx.fillStyle = p.shirt; ctx.fillRect(-5, -4, 10, 8);
+    ctx.fillStyle = p.skin; ctx.beginPath(); ctx.arc(2, 0, 4, 0, TAU); ctx.fill();
+    ctx.restore();
+  }
+
+  // cars
+  for (const c of cars) {
+    ctx.save(); ctx.translate(c.x, c.y); ctx.rotate(c.angle);
+    ctx.fillStyle = "rgba(0,0,0,.3)"; ctx.fillRect(-c.w/2 + 3, -c.h/2 + 3, c.w, c.h); // shadow
+    ctx.fillStyle = c.color; ctx.fillRect(-c.w/2, -c.h/2, c.w, c.h);
+    ctx.fillStyle = "rgba(20,25,35,.85)"; ctx.fillRect(-c.w/2 + 10, -c.h/2 + 3, c.w - 24, c.h - 6); // roof/glass
+    if (c.police) {
+      ctx.fillStyle = "#1a2a5a"; ctx.fillRect(-c.w/2, -c.h/2, 10, c.h); ctx.fillRect(c.w/2 - 10, -c.h/2, 10, c.h);
+      const on = Math.sin(c.sirenPhase) > 0;
+      ctx.fillStyle = on ? "#ff4040" : "#4060ff";
+      ctx.fillRect(-4, -c.h/2 - 2, 8, 4);
+    }
+    // headlights
+    ctx.fillStyle = "#ffe9a0"; ctx.fillRect(c.w/2 - 3, -c.h/2 + 2, 3, 5); ctx.fillRect(c.w/2 - 3, c.h/2 - 7, 3, 5);
+    if (c.hp < 50) { ctx.fillStyle = "rgba(60,60,60,.7)"; ctx.beginPath(); ctx.arc(0, 0, 8 + Math.random()*4, 0, TAU); ctx.fill(); }
+    ctx.restore();
+  }
+
+  // player on foot
+  if (player.onFoot) {
+    ctx.save(); ctx.translate(player.x, player.y); ctx.rotate(player.angle);
+    ctx.fillStyle = "rgba(0,0,0,.3)"; ctx.beginPath(); ctx.arc(2, 2, 8, 0, TAU); ctx.fill();
+    ctx.fillStyle = "#e6dbc8"; ctx.fillRect(-6, -5, 12, 10); // jacket
+    ctx.fillStyle = "#e8b88a"; ctx.beginPath(); ctx.arc(3, 0, 5, 0, TAU); ctx.fill();
+    ctx.restore();
+    // E prompt
+    const near = nearestCar(player.x, player.y, 55);
+    if (near && !near.police) {
+      ctx.fillStyle = "#fff"; ctx.font = "bold 13px sans-serif"; ctx.textAlign = "center";
+      ctx.fillText("E", near.x, near.y - 24);
+    }
+  }
+  ctx.restore();
+
+  // minimap
+  mmctx.fillStyle = "#10131a"; mmctx.fillRect(0, 0, 160, 160);
+  const s = 160 / WORLD;
+  for (let ty = 0; ty < GRID; ty++) for (let tx = 0; tx < GRID; tx++) {
+    const t = map[ty][tx];
+    if (t === 0) mmctx.fillStyle = "#3a3f48";
+    else if (t === 2) mmctx.fillStyle = "#31502f";
+    else if (t === 3) mmctx.fillStyle = "#1d3d5c";
+    else continue;
+    mmctx.fillRect(tx * TILE * s, ty * TILE * s, TILE * s + 0.5, TILE * s + 0.5);
+  }
+  if (mission) {
+    mmctx.fillStyle = "#ffd33d";
+    mmctx.beginPath(); mmctx.arc(mission.x * s, mission.y * s, 4, 0, TAU); mmctx.fill();
+  }
+  for (const c of cars) if (c.police) {
+    mmctx.fillStyle = "#4d8bff";
+    mmctx.fillRect(c.x * s - 1.5, c.y * s - 1.5, 3, 3);
+  }
+  mmctx.fillStyle = "#7ee787";
+  mmctx.beginPath(); mmctx.arc(player.x * s, player.y * s, 3.5, 0, TAU); mmctx.fill();
+}
+
+// ============================================================ loop
+let last = performance.now(), started = false;
+function frame(now) {
+  const dt = Math.min((now - last) / 1000, 0.05);
+  last = now;
+  if (started) { update(dt); draw(); }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+function start() {
+  if (started) return;
+  started = true;
+  document.getElementById("splash").remove();
+  newMission();
+}
+document.getElementById("splash").addEventListener("click", start);
+addEventListener("keydown", start, { once: false });
+</script>
+</body>
+</html>
